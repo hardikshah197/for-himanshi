@@ -767,8 +767,61 @@ const Sound = {
       if (this.ctx.state === "suspended") this.ctx.resume();
     } catch (e) {}
   },
-  ok() { return this.ctx && !this.muted && this.ctx.state === "running"; },
-  setMuted(m) { this.muted = m; if (this.master) this.master.gain.setTargetAtTime(m ? 0 : .6, this.ctx.currentTime, .05); if (m) this.stopPiano(); },
+  ok() { return this.ctx && !this.muted && this.ctx.state !== "closed"; },
+  setMuted(m) {
+    this.muted = m; if (this.master) this.master.gain.setTargetAtTime(m ? 0 : .6, this.ctx.currentTime, .05);
+    if (m) { this.stopPiano(); this.stopMusic(); } else if (!this.pianoTimer) this.startMusic();
+  },
+  unlocked: false,
+  unlock() {
+    this.init();
+    if (this.unlocked || !this.ctx) return;
+    this.unlocked = true;
+    // iOS: let Web Audio play even when the ring/silent switch is on
+    try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) {}
+    try {
+      const a = document.createElement("audio");
+      a.setAttribute("playsinline", ""); a.loop = true; a.volume = 0.01;
+      a.src = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQQAAAAAAAAA";
+      const p = a.play(); if (p && p.catch) p.catch(() => {});
+      this.silentEl = a;
+    } catch (e) {}
+    // a tiny silent buffer kicks old iOS/Safari into "running"
+    try { const b = this.ctx.createBuffer(1, 1, 22050), s = this.ctx.createBufferSource(); s.buffer = b; s.connect(this.ctx.destination); s.start(0); } catch (e) {}
+    if (!this.muted) this.startMusic();
+  },
+  musicTimer: null, musicGain: null,
+  startMusic() {
+    if (this.musicTimer || !this.ctx || this.muted) return;
+    if (!this.musicGain) { this.musicGain = this.ctx.createGain(); this.musicGain.connect(this.master); }
+    this.musicGain.gain.cancelScheduledValues(this.ctx.currentTime);
+    this.musicGain.gain.setTargetAtTime(.55, this.ctx.currentTime, .4);
+    // soft music box: C – Am – F – G, one bar every 2.4 s
+    const bass = [130.8, 110, 87.3, 98];
+    const arp = [[523.3, 659.3, 784, 659.3], [440, 523.3, 659.3, 523.3], [349.2, 440, 523.3, 440], [392, 493.9, 587.3, 493.9]];
+    const top = [784, 659.3, 698.5, 587.3];
+    let i = 0;
+    const note = (f, delay, vol, dur) => {
+      const c = this.ctx, t = c.currentTime + delay, o = c.createOscillator(), o2 = c.createOscillator(), g = c.createGain();
+      o.type = "sine"; o2.type = "triangle"; o.frequency.value = f; o2.frequency.value = f * 2;
+      g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + .01); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+      const g2 = c.createGain(); g2.gain.value = .18; o.connect(g); o2.connect(g2); g2.connect(g); g.connect(this.musicGain);
+      o.start(t); o2.start(t); o.stop(t + dur + .05); o2.stop(t + dur + .05);
+    };
+    const bar = () => {
+      if (!this.ok()) return;
+      const k = i % 4;
+      note(bass[k], 0, .05, 2.2);
+      arp[k].forEach((f, j) => note(f, j * .6, .028, 1.1));
+      if (i % 2 === 0) note(top[k], 1.2, .02, 1.4);
+      i++;
+    };
+    bar(); this.musicTimer = setInterval(bar, 2400);
+  },
+  stopMusic() {
+    clearInterval(this.musicTimer); this.musicTimer = null;
+    if (this.musicGain && this.ctx) this.musicGain.gain.setTargetAtTime(.0001, this.ctx.currentTime, .3);
+  },
   tone(f, o = {}) {
     if (!this.ok()) return;
     const { dur = .2, type = "sine", vol = .2, delay = 0, attack = .006, slide = null } = o;
@@ -802,6 +855,7 @@ const Sound = {
   pianoNote(f, delay = 0, vol = .06) { this.tone(f, { dur: 2.4, vol, delay, attack: .01 }); this.tone(f * 2, { dur: 1.2, type: "triangle", vol: vol * .25, delay }); },
   startPiano() {
     if (this.pianoTimer) return;
+    this.stopMusic();
     const chords = [[261.6, 329.6, 392], [220, 261.6, 329.6], [174.6, 220, 261.6], [196, 246.9, 293.7]];
     const melody = [523.3, 587.3, 659.3, 587.3, 523.3, 440, 392, 440];
     let i = 0;
@@ -811,12 +865,17 @@ const Sound = {
     };
     play(); this.pianoTimer = setInterval(play, 2600);
   },
-  stopPiano() { clearInterval(this.pianoTimer); this.pianoTimer = null; }
+  stopPiano() { const was = !!this.pianoTimer; clearInterval(this.pianoTimer); this.pianoTimer = null; if (was && !this.muted) this.startMusic(); }
 };
-document.addEventListener("pointerdown", () => Sound.init(), { capture: true });
+["pointerdown", "touchstart", "touchend", "click", "keydown"].forEach(ev =>
+  document.addEventListener(ev, () => Sound.unlock(), { capture: true, passive: true }));
+document.addEventListener("visibilitychange", () => {
+  if (!Sound.ctx) return;
+  if (document.hidden) Sound.ctx.suspend && Sound.ctx.suspend(); else Sound.ctx.resume && Sound.ctx.resume();
+});
 const muteBtn = $("#mute");
 muteBtn.addEventListener("click", e => {
-  e.stopPropagation(); Sound.init(); Sound.setMuted(!Sound.muted);
+  e.stopPropagation(); Sound.unlock(); Sound.setMuted(!Sound.muted);
   muteBtn.textContent = Sound.muted ? "🔇" : "🔊";
   if (!Sound.muted && curRoot().classList && curRoot().classList.contains("dinner")) Sound.startPiano();
 });
